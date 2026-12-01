@@ -33,6 +33,12 @@
  *    marked note is detected via a label and kept; no further note is marked.
  *  - Footnotes inside table cells are not converted.
  *
+ * PDF/UA note: InDesign/MadeToTag export the link annotations on endnote
+ * references with a whitespace-only /Contents entry (PAC warning). This
+ * cannot be repaired from within InDesign (the annotations only exist after
+ * PDF export) nor with Acrobat JavaScript (no access to link /Contents).
+ * Drag the exported PDF onto fix-link-contents.bat (fix_link_contents.py).
+ *
  * Requires InDesign CC 2018 (13.0) or later.
  *
  * Authors: Martin Kraetke (@mkraetke), Claude, Kimi
@@ -84,6 +90,7 @@
             confirmExisting: "The document already contains %1 endnote(s). Their story will be re-threaded into the configured frames and the numbering may change. Continue?",
             done: "%1 footnote(s) converted to endnotes.\n%2 endnote frame(s) created.",
             doneStar: "The first note was marked with \"%1\".",
+            emptyRemoved: "%1 empty endnote frame(s) removed.",
             starKept: "A note marked with a special character already exists and was kept; no new note was marked.",
             starInFrame: "It could not be added to the endnote story and was placed in a separate frame.",
             overset: "Warning: the endnote story is overset. Increase the frame height or add pages.",
@@ -124,6 +131,7 @@
             confirmExisting: "Das Dokument enth\u00E4lt bereits %1 Endnote(n). Der Endnotentext wird neu verkettet und die Nummerierung kann sich \u00E4ndern. Fortfahren?",
             done: "%1 Fu\u00DFnote(n) in Endnoten umgewandelt.\n%2 Endnotenrahmen erstellt.",
             doneStar: "Die erste Anmerkung wurde mit \u201E%1\u201C markiert.",
+            emptyRemoved: "%1 leere(r) Endnotenrahmen entfernt.",
             starKept: "Eine mit Sonderzeichen markierte Anmerkung ist bereits vorhanden und wurde beibehalten; keine neue Anmerkung wurde markiert.",
             starInFrame: "Sie konnte nicht in den Endnotentext eingef\u00FCgt werden und steht in einem eigenen Rahmen.",
             overset: "Warnung: Der Endnotentext ist \u00FCbersatzt. Vergr\u00F6\u00DFern Sie die Rahmenh\u00F6he oder f\u00FCgen Sie Seiten hinzu.",
@@ -565,17 +573,6 @@
         return chars.itemByRange(start, chars.length - 1);
     }
 
-    /* Range of the whole footnote text after the marker, separator included.
-       Used for endnote conversion, so the endnote keeps the separator (e.g. a
-       tab) that separated the footnote number from its text. */
-    function footnoteBodyRange(fn) {
-        var chars = fn.texts[0].characters;
-        if (chars.length === 0) return null;
-        var start = isFootnoteMarker(chars[0].contents) ? 1 : 0;
-        if (start >= chars.length) return null;
-        return chars.itemByRange(start, chars.length - 1);
-    }
-
     function captureParagraphStyles(text) {
         var styles = [];
         var paras = text.paragraphs;
@@ -724,7 +721,8 @@
         scope: { names: ["scopeValue", "endnoteScope"], pattern: /scope/i },
         restart: { names: ["restartEndnoteNumbering", "restartNumbering"], pattern: /restart/i },
         textStyle: { names: ["endnoteTextStyle", "endnoteParagraphStyle"], pattern: /(text|paragraph)Style$/i },
-        markerStyle: { names: ["endnoteMarkerStyle", "endnoteReferenceStyle"], pattern: /(marker|reference)Style$/i }
+        markerStyle: { names: ["endnoteMarkerStyle", "endnoteReferenceStyle"], pattern: /(marker|reference)Style$/i },
+        separator: { names: ["endnoteSeparatorText", "separatorText"], pattern: /separator/i }
     };
 
     var resolvedPropNames = {};
@@ -788,6 +786,10 @@
     function configureEndnoteOptions(doc, cfg) {
         setEndnoteEnum(doc, "scope", ["EndnoteScope.ENDNOTE_DOCUMENT_SCOPE", "EndnoteScope.DOCUMENT_SCOPE"]);
         setEndnoteEnum(doc, "restart", ["EndnoteRestarting.CONTINUOUS", "EndnoteRestarting.DONT_RESTART"]);
+        try {
+            var fnSeparator = doc.footnoteOptions.separatorText;
+            if (fnSeparator) setEndnoteOption(doc, "separator", fnSeparator);
+        } catch (e) {}
         return {
             startOk: setEndnoteOption(doc, "start", cfg.startNumber),
             referenceStyleOk: setEndnoteOption(doc, "markerStyle", cfg.referenceStyleRef),
@@ -927,14 +929,13 @@
         return min < 0 ? 0 : min;
     }
 
-    function convertToEndnote(doc, fn, ctx) {
+    function convertToEndnote(doc, fn, separator, ctx) {
         var ip = fn.storyOffset;
         if (!ip.createEndnote) throw new Error(L("errEndnotes"));
         var en = ip.createEndnote();
         var origStyles = captureParagraphStyles(fn.texts[0]);
-        // the separator (e.g. a tab) moves along with the text, so the endnote
-        // keeps the distance between number and text that the footnote had
-        var range = footnoteBodyRange(fn);
+        // InDesign inserts the endnote separator itself (endnote options)
+        var range = footnoteContentRange(fn, separator);
         if (range && !moveText(range, endnoteTextOf(en))) ctx.lossyMove = true;
         applyNoteParagraphStyles(endnoteTextOf(en).paragraphs, origStyles, ctx);
         if (!ctx.referenceStyleOk) applyEndnoteReferenceStyle(doc, en, ctx.referenceStyle);
@@ -1029,12 +1030,34 @@
         return count;
     }
 
+    /* Removes frames at the end of the endnote thread that received no text.
+       Text fills the thread in order, so only trailing frames can be empty.
+       Returns the number of removed frames. */
+    function removeEmptyEndnoteFrames(story) {
+        try { story.recompose(); } catch (e) {}
+        var containers = story.textContainers;
+        var removed = 0;
+        for (var i = containers.length - 1; i >= 1; i--) {
+            var frame = containers[i];
+            var empty = false;
+            try { empty = frame.characters.length === 0; } catch (e2) {}
+            if (!empty) break;
+            try {
+                frame.remove();
+                removed++;
+            } catch (e3) {
+                break;
+            }
+        }
+        return removed;
+    }
+
     // ------------------------------------------------------------------
     // Main
     // ------------------------------------------------------------------
 
     function run(doc, cfg) {
-        var report = { converted: 0, frames: 0, star: false, starInFrame: false, starKept: false, starOverset: false, overset: false, startFailed: false, lossy: false };
+        var report = { converted: 0, frames: 0, emptyRemoved: 0, star: false, starInFrame: false, starKept: false, starOverset: false, overset: false, startFailed: false, lossy: false };
         var fo = doc.footnoteOptions;
         var separator = resolveSeparator(fo.separatorText);
 
@@ -1060,7 +1083,7 @@
             var knownStoryIds = storyIdSet(doc);
             var endnotes = [];
             for (var i = startIndex; i < notes.length; i++) {
-                endnotes.push(convertToEndnote(doc, notes[i].fn, ctx));
+                endnotes.push(convertToEndnote(doc, notes[i].fn, separator, ctx));
                 report.converted++;
             }
 
@@ -1090,6 +1113,8 @@
 
             if (!story) return;
             report.frames = layoutEndnoteFrames(doc, story, cfg, firstPageOffset, origPageCount, starFrame);
+            report.emptyRemoved = removeEmptyEndnoteFrames(story);
+            report.frames -= report.emptyRemoved;
             try { report.overset = story.overflows; } catch (e) {}
         });
         return report;
@@ -1146,6 +1171,7 @@
             return;
         }
         var msg = report.converted > 0 ? L("done", report.converted, report.frames) : "";
+        if (report.emptyRemoved > 0) msg += (msg ? "\n" : "") + L("emptyRemoved", report.emptyRemoved);
         if (report.star) msg += (msg ? "\n" : "") + L("doneStar", cfg.specialChar);
         if (report.starInFrame) msg += "\n" + L("starInFrame");
         if (report.starKept) msg += (msg ? "\n" : "") + L("starKept");
